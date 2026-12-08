@@ -50,6 +50,8 @@ public class SyncService {
 
             // Mark last synced timestamp
             repo.setLastSyncedAt(Instant.now());
+            repo.setLastSyncFailedAt(null);
+            repo.setLastSyncError(null);
             repositoryRepository.save(repo);
             metricsComputationService.computeAndSnapshot(repo);
 
@@ -58,6 +60,11 @@ public class SyncService {
         } catch (Exception e) {
             log.error("Sync failed for {}: {}",
                     repo.getFullName(), e.getMessage(), e);
+            // Record the failure so the client can stop waiting and show it
+            String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            repo.setLastSyncFailedAt(Instant.now());
+            repo.setLastSyncError(reason.length() > 500 ? reason.substring(0, 500) : reason);
+            repositoryRepository.save(repo);
         }
     }
 
@@ -102,7 +109,8 @@ public class SyncService {
         pr.setMergedAt(parseInstant(dto.mergedAt()));
         pr.setClosedAt(parseInstant(dto.closedAt()));
 
-        if (dto.merged() != null && dto.merged()) {
+        // The list-PRs endpoint never sends `merged`, only `merged_at`, so use either
+        if (dto.mergedAt() != null || Boolean.TRUE.equals(dto.merged())) {
             pr.setState("merged");
         } else {
             pr.setState(dto.state());

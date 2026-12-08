@@ -8,6 +8,7 @@ import com.devMetrics.develop.repository.CommitRepository;
 import com.devMetrics.develop.repository.ContributorRepository;
 import com.devMetrics.develop.repository.MetricsSnapshotRepository;
 import com.devMetrics.develop.repository.PullRequestRepository;
+import com.devMetrics.develop.repository.RepositoryRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -16,8 +17,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.stream.Stream;
 
 @Service
 @RequiredArgsConstructor
@@ -29,56 +32,123 @@ public class MetricsComputationService {
     private final CommitRepository commitRepository;
     private final ContributorRepository contributorRepository;
     private final MetricsSnapshotRepository metricsSnapshotRepository;
+    private final RepositoryRepository repositoryRepository;
+
+    private static final ZoneId ZONE = ZoneId.systemDefault();
+
+    // Past snapshots are rebuilt from at most this many days of history
+    private static final int MAX_BACKFILL_DAYS = 365;
 
     // Called after every sync completes
     public void computeAndSnapshot(Repository repo) {
         log.info("Computing metrics for: {}", repo.getFullName());
 
-        LocalDate today = LocalDate.now();
-
-        // Always recompute today's snapshot — overwrite if exists
-        MetricsSnapshot existing = metricsSnapshotRepository
-                .findByRepoAndSnapshotDate(repo, today)
-                .orElse(null);
-
-        MetricsSnapshot snapshot = existing != null
-                ? existing
-                : MetricsSnapshot.builder()
-                .repo(repo)
-                .snapshotDate(today)
-                .build();
-
-        // Fetch raw data
         List<PullRequest> allPrs     = pullRequestRepository.findByRepo(repo);
         List<Commit>      allCommits = commitRepository.findByRepo(repo);
 
-        // Compute each metric group
-        computePrMetrics(snapshot, allPrs);
-        computeChurnMetrics(snapshot, allCommits);
-        computeVelocityMetrics(snapshot, repo, allPrs, allCommits);
-        computeHealthScore(snapshot);
-
-        metricsSnapshotRepository.save(snapshot);
+        // Today's snapshot is always recomputed, as of right now
+        MetricsSnapshot today = snapshotAsOf(repo, LocalDate.now(), Instant.now(), allPrs, allCommits);
 
         log.info("Metrics snapshot saved for: {} | health: {}",
-                repo.getFullName(), snapshot.getHealthScore());
+                repo.getFullName(), today.getHealthScore());
+
+        backfillHistory(repo, allPrs, allCommits);
+    }
+
+    // Rebuild one snapshot per past day from the PR and commit timestamps already
+    // stored, so trends work straight after a repo's first sync. The first run
+    // rewrites every past day (older snapshots could hold wrong numbers); after
+    // that only days with no snapshot, such as when the server was down, are filled.
+    private void backfillHistory(
+            Repository repo, List<PullRequest> prs, List<Commit> commits) {
+
+        Optional<LocalDate> firstActivity = Stream.concat(
+                        prs.stream().map(PullRequest::getOpenedAt),
+                        commits.stream().map(Commit::getCommittedAt))
+                .filter(Objects::nonNull)
+                .min(Comparator.naturalOrder())
+                .map(i -> LocalDate.ofInstant(i, ZONE));
+        if (firstActivity.isEmpty()) return;
+
+        LocalDate today = LocalDate.now();
+        LocalDate start = firstActivity.get();
+        if (start.isBefore(today.minusDays(MAX_BACKFILL_DAYS))) {
+            start = today.minusDays(MAX_BACKFILL_DAYS);
+        }
+
+        boolean rewriteAll = !repo.isHistoryBackfilled();
+        Set<LocalDate> existing = new HashSet<>();
+        if (!rewriteAll) {
+            metricsSnapshotRepository.findByRepoSince(repo, start)
+                    .forEach(m -> existing.add(m.getSnapshotDate()));
+        }
+
+        int written = 0;
+        for (LocalDate day = start; day.isBefore(today); day = day.plusDays(1)) {
+            if (existing.contains(day)) continue;
+            Instant endOfDay = day.plusDays(1).atStartOfDay(ZONE).toInstant();
+            snapshotAsOf(repo, day, endOfDay, prs, commits);
+            written++;
+        }
+
+        if (rewriteAll) {
+            repo.setHistoryBackfilled(true);
+            repositoryRepository.save(repo);
+        }
+        if (written > 0) {
+            log.info("Backfilled {} daily snapshots for {}", written, repo.getFullName());
+        }
+    }
+
+    // Compute and save the snapshot for `date`, counting only what had happened by `asOf`
+    private MetricsSnapshot snapshotAsOf(
+            Repository repo, LocalDate date, Instant asOf,
+            List<PullRequest> allPrs, List<Commit> allCommits) {
+
+        MetricsSnapshot snapshot = metricsSnapshotRepository
+                .findByRepoAndSnapshotDate(repo, date)
+                .orElseGet(() -> MetricsSnapshot.builder()
+                        .repo(repo)
+                        .snapshotDate(date)
+                        .build());
+
+        List<PullRequest> prs = allPrs.stream()
+                .filter(p -> p.getOpenedAt() != null && !p.getOpenedAt().isAfter(asOf))
+                .toList();
+        List<Commit> commits = allCommits.stream()
+                .filter(c -> c.getCommittedAt() == null || !c.getCommittedAt().isAfter(asOf))
+                .toList();
+
+        computePrMetrics(snapshot, prs, asOf);
+        computeChurnMetrics(snapshot, commits);
+        computeVelocityMetrics(snapshot, prs, commits, asOf);
+        computeHealthScore(snapshot);
+
+        return metricsSnapshotRepository.save(snapshot);
+    }
+
+    // A PR's state at `asOf`, from its timestamps rather than its current state
+    private static String stateAsOf(PullRequest p, Instant asOf) {
+        if (p.getMergedAt() != null && !p.getMergedAt().isAfter(asOf)) return "merged";
+        if (p.getClosedAt() != null && !p.getClosedAt().isAfter(asOf)) return "closed";
+        return "open";
     }
 
     // ── PR Metrics ──────────────────────────────────────────────────────
 
     private void computePrMetrics(
-            MetricsSnapshot snapshot, List<PullRequest> prs) {
+            MetricsSnapshot snapshot, List<PullRequest> prs, Instant asOf) {
 
         long openCount   = prs.stream()
-                .filter(p -> "open".equals(p.getState()))
+                .filter(p -> "open".equals(stateAsOf(p, asOf)))
                 .count();
 
         long mergedCount = prs.stream()
-                .filter(p -> "merged".equals(p.getState()))
+                .filter(p -> "merged".equals(stateAsOf(p, asOf)))
                 .count();
 
         long closedCount = prs.stream()
-                .filter(p -> "closed".equals(p.getState()))
+                .filter(p -> "closed".equals(stateAsOf(p, asOf)))
                 .count();
 
         snapshot.setOpenPrCount((int) openCount);
@@ -87,7 +157,7 @@ public class MetricsComputationService {
 
         // Avg merge time — only PRs that were actually merged
         OptionalDouble avgMergeHours = prs.stream()
-                .filter(p -> "merged".equals(p.getState()))
+                .filter(p -> "merged".equals(stateAsOf(p, asOf)))
                 .filter(p -> p.getOpenedAt() != null
                         && p.getMergedAt() != null)
                 .mapToLong(p -> Duration.between(
@@ -103,7 +173,8 @@ public class MetricsComputationService {
         // Avg time to first review
         OptionalDouble avgReviewHours = prs.stream()
                 .filter(p -> p.getOpenedAt() != null
-                        && p.getFirstReviewAt() != null)
+                        && p.getFirstReviewAt() != null
+                        && !p.getFirstReviewAt().isAfter(asOf))
                 .mapToLong(p -> Duration.between(
                         p.getOpenedAt(), p.getFirstReviewAt()).toMinutes())
                 .average();
@@ -153,12 +224,12 @@ public class MetricsComputationService {
 
     private void computeVelocityMetrics(
             MetricsSnapshot snapshot,
-            Repository repo,
             List<PullRequest> prs,
-            List<Commit> commits) {
+            List<Commit> commits,
+            Instant asOf) {
 
-        // Active = contributed at least once in last 30 days
-        Instant thirtyDaysAgo = Instant.now().minus(30, ChronoUnit.DAYS);
+        // Active = contributed at least once in the 30 days before asOf
+        Instant thirtyDaysAgo = asOf.minus(30, ChronoUnit.DAYS);
 
         Set<String> activeContributorLogins = new HashSet<>();
 
@@ -185,7 +256,7 @@ public class MetricsComputationService {
         }
 
         // Velocity window — last 4 weeks
-        Instant fourWeeksAgo = Instant.now().minus(28, ChronoUnit.DAYS);
+        Instant fourWeeksAgo = asOf.minus(28, ChronoUnit.DAYS);
         double weeks = 4.0;
 
         long recentPrs = prs.stream()
@@ -264,15 +335,5 @@ public class MetricsComputationService {
 
     private double round2(double value) {
         return Math.round(value * 100.0) / 100.0;
-    }
-
-    // Find snapshot by repo + date — used for upsert
-    private Optional<MetricsSnapshot> findByRepoAndSnapshotDate(
-            Repository repo, LocalDate date) {
-        return metricsSnapshotRepository
-                .findByRepoSince(repo, date)
-                .stream()
-                .filter(m -> m.getSnapshotDate().equals(date))
-                .findFirst();
     }
 }
