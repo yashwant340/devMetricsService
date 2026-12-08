@@ -11,9 +11,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.stereotype.Service;
+import io.netty.channel.ChannelOption;
+import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
+import reactor.netty.http.client.HttpClient;
+import reactor.netty.resources.ConnectionProvider;
+import reactor.util.retry.Retry;
+import reactor.util.retry.RetryBackoffSpec;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,11 +34,35 @@ public class GitHubApiService {
 
     private final WebClient webClient;
 
+    // A stalled connection used to hang a sync until the OS reset it (12+ minutes).
+    // Fail a read that goes quiet for 30 s, and retry connection-level failures and
+    // GitHub 5xx responses a few times with backoff.
+    private static final RetryBackoffSpec RETRY = Retry.backoff(3, Duration.ofSeconds(1))
+            .filter(GitHubApiService::isTransient)
+            .onRetryExhaustedThrow((spec, signal) -> signal.failure());
+
+    private static boolean isTransient(Throwable e) {
+        return e instanceof WebClientRequestException
+                || (e instanceof WebClientResponseException r && r.getStatusCode().is5xxServerError());
+    }
+
     public GitHubApiService() {
+        // Drop idle pooled connections before GitHub closes them, so a reused one isn't dead
+        ConnectionProvider pool = ConnectionProvider.builder("github")
+                .maxIdleTime(Duration.ofSeconds(20))
+                .build();
+        HttpClient http = HttpClient.create(pool)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 10_000)
+                .responseTimeout(Duration.ofSeconds(30));
+
         this.webClient = WebClient.builder()
+                .clientConnector(new ReactorClientHttpConnector(http))
                 .baseUrl("https://api.github.com")
                 .defaultHeader("Accept", "application/vnd.github+json")
                 .defaultHeader("X-GitHub-Api-Version", "2022-11-28")
+                // A single-commit response includes the full diff, which can pass the
+                // 256 KB default for a large commit (lockfiles, generated code).
+                .codecs(codecs -> codecs.defaultCodecs().maxInMemorySize(16 * 1024 * 1024))
                 .build();
     }
 
@@ -109,6 +142,7 @@ public class GitHubApiService {
                     .retrieve()
                     .bodyToFlux(GitHubPrDto.class)
                     .collectList()
+                    .retryWhen(RETRY)
                     .block();
 
             log.info("Fetched pull request{}", fullName);
@@ -132,6 +166,7 @@ public class GitHubApiService {
                 .retrieve()
                 .bodyToFlux(GitHubReviewDto.class)
                 .collectList()
+                .retryWhen(RETRY)
                 .block();
     }
 
@@ -158,6 +193,7 @@ public class GitHubApiService {
                     .retrieve()
                     .bodyToFlux(GitHubCommitDto.class)
                     .collectList()
+                    .retryWhen(RETRY)
                     .block();
 
             if (batch == null || batch.isEmpty()) break;
@@ -180,6 +216,7 @@ public class GitHubApiService {
                 .header("Authorization", "Bearer " + accessToken)
                 .retrieve()
                 .bodyToMono(GitHubCommitDto.class)
+                .retryWhen(RETRY)
                 .block();
     }
 }

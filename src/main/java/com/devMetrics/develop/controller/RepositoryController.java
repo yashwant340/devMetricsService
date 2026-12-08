@@ -76,6 +76,8 @@ public class RepositoryController {
             String defaultBranch,
             boolean isPrivate,
             Instant lastSyncedAt,
+            Instant lastSyncFailedAt,
+            String lastSyncError,
             Instant createdAt
     ) {
         public static RepoResponse from(Repository r) {
@@ -84,7 +86,8 @@ public class RepositoryController {
                     r.getOwnerLogin(), r.getDescription(),
                     r.getLanguage(), r.getStarsCount(),
                     r.getDefaultBranch(), r.isPrivate(),
-                    r.getLastSyncedAt(), r.getCreatedAt()
+                    r.getLastSyncedAt(), r.getLastSyncFailedAt(),
+                    r.getLastSyncError(), r.getCreatedAt()
             );
         }
     }

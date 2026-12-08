@@ -61,6 +61,13 @@ public class Repository {
     @Column(name = "last_synced_at")
     private Instant lastSyncedAt;
 
+    /** When the latest sync failed, and why. Both are cleared by a successful sync. */
+    @Column(name = "last_sync_failed_at")
+    private Instant lastSyncFailedAt;
+
+    @Column(name = "last_sync_error", length = 500)
+    private String lastSyncError;
+
     /**
      * Set only after the complete commit history has been imported. This lets
      * repositories created before full-history sync was introduced backfill on
@@ -69,6 +76,14 @@ public class Repository {
     @Builder.Default
     @Column(name = "commit_history_synced", nullable = false, columnDefinition = "boolean default false")
     private boolean commitHistorySynced = false;
+
+    /**
+     * Set once past daily snapshots have been rebuilt from the stored PRs and
+     * commits. Later syncs only fill in days that have no snapshot.
+     */
+    @Builder.Default
+    @Column(name = "history_backfilled", nullable = false, columnDefinition = "boolean default false")
+    private boolean historyBackfilled = false;
 
     @Column(name = "created_at", updatable = false)
     private Instant createdAt;
